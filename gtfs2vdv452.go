@@ -1,0 +1,423 @@
+// Copyright 2016 Patrick Brosi
+// Authors: info@patrickbrosi.de
+
+//
+// Use of this source code is governed by a GPL v2
+// license that can be found in the LICENSE file
+
+package main
+
+import (
+	"fmt"
+	"github.com/patrickbr/gtfsparser"
+	"github.com/patrickbr/gtfsparser/gtfs"
+	flag "github.com/spf13/pflag"
+	"math"
+	"os"
+	"path"
+	"strconv"
+	"patrickbrosi.de/vdv452writer"
+	"patrickbrosi.de/vdv452parser"
+	"patrickbrosi.de/vdv452parser/vdv452"
+)
+
+type StopPair struct {
+	from uint
+	to uint
+}
+
+var DEG_TO_RAD float64 = 0.017453292519943295769236907684886127134428718885417254560
+
+var fahrtGruppCount int = 0
+
+// Calculate the distance in meter between two lat,lng pairs
+func haversine(latA float64, lonA float64, latB float64, lonB float64) float64 {
+	latA = latA * DEG_TO_RAD
+	lonA = lonA * DEG_TO_RAD
+	latB = latB * DEG_TO_RAD
+	lonB = lonB * DEG_TO_RAD
+
+	dlat := latB - latA
+	dlon := lonB - lonA
+
+	sindlat := math.Sin(dlat / 2)
+	sindlon := math.Sin(dlon / 2)
+
+	a := sindlat*sindlat + math.Cos(latA)*math.Cos(latB)*sindlon*sindlon
+
+	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+
+	return c * 6378137.0
+}
+
+func getFahrzeitGruppe(op uint64, fahrzeiten map[StopPair]int, haltezeiten map[uint]int, feed *vdv452parser.VDV452) int {
+	fahrMatch := false
+	waitMatch := false
+
+	for id, times := range feed.TravelTimes {
+		opDep := id / 1000000000
+		gruppe := id - opDep * 1000000000
+
+		if op != opDep {
+			continue
+		}
+
+		for pair, sec := range fahrzeiten {
+			ft := uint64(1*100000000000000) + uint64(pair.from)*100000000 + 1*1000000 + uint64(pair.to)
+
+			if secPres, ok := times[ft]; ok && sec == secPres {
+				fahrMatch = true
+			} else {
+				fahrMatch = false
+				break
+			}
+		}
+
+		if _, ok := feed.WaitTimes[gruppe]; !ok {
+			fahrMatch = false
+			waitMatch = false
+			continue;
+		}
+
+		for sid, sec := range haltezeiten {
+			ft := uint64(1*1000000) + uint64(sid)
+
+			if secPres, ok := feed.WaitTimes[gruppe][ft]; ok && sec == secPres {
+				waitMatch = true
+			} else {
+				waitMatch = false
+				break
+			}
+		}
+
+		if fahrMatch && waitMatch {
+			return int(gruppe)
+		} else {
+			fahrMatch = false
+			waitMatch = false
+		}
+	}
+
+	fahrtGruppCount += 1
+
+	feed.TravelTimes[uint64(op) * 1000000000 + uint64(fahrtGruppCount)] = make(map[uint64]int)
+	feed.WaitTimes[uint64(fahrtGruppCount)] = make(map[uint64]int)
+
+	for pair, sec := range fahrzeiten {
+		ft := uint64(1*100000000000000) + uint64(pair.from)*uint64(100000000) + uint64(1*1000000) + uint64(pair.to)
+		feed.TravelTimes[uint64(op) * 1000000000 + uint64(fahrtGruppCount)][uint64(ft)] = sec
+	}
+
+	for id, sec := range haltezeiten {
+		ft := 1*1000000 + id
+		feed.WaitTimes[uint64(fahrtGruppCount)][uint64(ft)] = sec
+	}
+
+	return fahrtGruppCount
+}
+
+func main() {
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "gtfs2vdv452 - (C) 2016-2024 by P. Brosi <info@patrickbrosi.de>\n\nUsage:\n\n  %s [<options>] <input GTFS>\n\nAllowed options:\n\n", os.Args[0])
+		flag.PrintDefaults()
+	}
+
+	help := flag.BoolP("help", "?", false, "this message")
+	divaProj := flag.StringP("diva-proj", "", "+proj=tmerc +lat_0=0 +lon_0=9 +k=1 +x_0=3500000 +y_0=0 +ellps=bessel +towgs84=584.8,67.0,400.3,0.105,0.013,-2.378,10.29 +units=m +no_defs", "projection used for DIVA POS_X and POS_Y in REC_FP, default is Gauss-Krüger Zone 3")
+	outputPath := flag.StringP("output", "o", "vdv452-out", "gtfs output directory or zip file (must end with .zip)")
+	flag.Parse()
+
+	if *help {
+		flag.Usage()
+		return
+	}
+
+	gtfspaths := flag.Args()
+
+	if len(gtfspaths) == 0 {
+		fmt.Fprintln(os.Stderr, "No GTFS location specified, see --help")
+		os.Exit(1)
+	}
+
+	// defer func() {
+		// if r := recover(); r != nil {
+			// fmt.Fprintln(os.Stderr, "Error:", r)
+		// }
+	// }()
+
+	gtfsfeed := gtfsparser.NewFeed()
+	var e error
+
+	for i, gtfsPath := range gtfspaths {
+		fmt.Fprintf(os.Stdout, "Parsing GTFS feed in '%s' ...", gtfsPath)
+		if len(gtfspaths) > 1 {
+			prefix := strconv.FormatInt(int64(i), 10) + "#"
+			e = gtfsfeed.PrefixParse(gtfsPath, prefix)
+		} else {
+			e = gtfsfeed.Parse(gtfsPath)
+		}
+		if e != nil {
+			break
+		}
+	}
+
+	fmt.Fprintf(os.Stdout, "... done\n")
+
+	if e != nil {
+		fmt.Fprintf(os.Stderr, "\nError while parsing GTFS feed:\n")
+		fmt.Fprintln(os.Stderr, e.Error())
+		fmt.Fprintln(os.Stdout, "\nYou may want to try running gtfstidy with --fix for error fixing / skipping. See --help for details.")
+		os.Exit(1)
+	}
+
+	feed := vdv452parser.NewVDV452(*divaProj)
+
+	if len(gtfsfeed.FeedInfos) > 0 {
+		feed.Validity = int(gtfsfeed.FeedInfos[0].Start_date.Year()) * 10000 + int(gtfsfeed.FeedInfos[0].Start_date.Month()) * 100 + int(gtfsfeed.FeedInfos[0].Start_date.Day())
+		feed.BaseVersion = feed.Validity
+		feed.BaseVersionText = gtfsfeed.FeedInfos[0].Version
+	}
+
+	serviceMap := make(map[string]uint64, 0)
+	serviceIdCount := uint64(1)
+
+	for sid, service := range gtfsfeed.Services {
+		feed.DayTypes[serviceIdCount] = &vdv452.DayType{DayTypeNo: int(serviceIdCount), OperatingDays: make(map[uint64]vdv452.Void, 0)}
+		serviceMap[sid] = serviceIdCount
+
+		start := service.GetFirstDefinedDate()
+		end := service.GetLastDefinedDate()
+		for d := start; !d.GetTime().After(end.GetTime()); d = d.GetOffsettedDate(1) {
+			if service.IsActiveOn(d) {
+				feed.DayTypes[serviceIdCount].OperatingDays[uint64(d.Year()) * 10000 +uint64(d.Month()) * 100 + uint64(d.Day())] = vdv452.Void{}
+			}
+		}
+
+		serviceIdCount += 1
+	}
+
+	stopMap := make(map[string]uint, 0)
+	stopIdCount := uint(1)
+
+	parentCount := make(map[*gtfs.Stop]uint, 0)
+
+	// write child stops
+	for sid, stop := range gtfsfeed.Stops {
+		if stop.Location_type != 0 {
+			continue
+		}
+		s := new(vdv452.Stop)
+
+		// 1 = Haltepunkt
+		s.Point_Type = int8(1)
+		s.Point_No = stopIdCount
+
+		stopMap[sid] = stopIdCount
+		stopIdCount += 1
+
+		if stop.Parent_station != nil {
+			if _, ok :=parentCount[stop.Parent_station]; !ok {
+				parentCount[stop.Parent_station] = 0
+			}
+
+			if _, ok :=stopMap[stop.Parent_station.Id]; !ok {
+				stopMap[stop.Parent_station.Id] = stopIdCount
+				stopIdCount += 1
+			}
+
+			s.Stop_Point_No = parentCount[stop.Parent_station]
+
+			parentCount[stop.Parent_station] = 	parentCount[stop.Parent_station] + 1
+		} else {
+			s.Stop_Point_No =  0
+		}
+
+		feed.Stops[uint64(s.Point_Type)*7000000+uint64(s.Point_No)] = s
+	}
+
+	for sid, stop := range gtfsfeed.Stops {
+		if stop.Location_type != 0 {
+			continue
+		}
+		s := new(vdv452.Stop)
+		// 1 = Haltepunkt
+		s.Point_Type = int8(1)
+
+		s.Point_No = stopMap[sid]
+		s.Point_Desc = stop.Name
+		s.Stop_No_International = stop.Id
+		if stop.Parent_station != nil {
+			s.Stop_No = stopMap[stop.Parent_station.Id]
+			s.Stop_Type = int8(1)  // 1: Haltepunkt
+			s.Stop_Abbr = strconv.Itoa(int(s.Stop_No))
+			s.Stop_Desc = stop.Parent_station.Name
+		} else {
+			s.Stop_No = stopIdCount
+			s.Stop_Abbr = strconv.Itoa(int(s.Stop_No))
+			stopIdCount += 1
+			s.Stop_Desc = stop.Name
+			s.Stop_No_International = stop.Id
+		}
+
+		s.Longitude = stop.Lon
+		s.Latitude = stop.Lat
+
+		if sEx, ok := feed.Stops[uint64(s.Point_Type)*7000000+uint64(s.Point_No)]; ok {
+			sEx.Point_Type = s.Point_Type
+			sEx.Point_No = s.Point_No
+			sEx.Point_Desc = s.Point_Desc
+			sEx.Stop_No =s.Stop_No
+			sEx.Stop_Type = s.Stop_Type
+			sEx.Stop_Abbr = s.Stop_Abbr
+			sEx.Stop_Desc = s.Stop_Desc
+			sEx.Longitude = s.Longitude
+			sEx.Latitude = s.Latitude
+			sEx.Stop_No_International = s.Stop_No_International
+		} else {
+			feed.Stops[uint64(s.Point_Type)*7000000+uint64(s.Point_No)] = s
+		}
+	}
+
+	agencyMap := make(map[string]uint, 0)
+	agencyIdCount := uint(0)
+
+	for aid, agency := range gtfsfeed.Agencies {
+		op := new(vdv452.OperatingDepartment	)
+		agencyIdCount += 1
+		agencyMap[aid] = agencyIdCount
+		feed.Network[uint16(agencyIdCount)] = make(map[uint64]int)
+		op.OpDepNo = int(agencyIdCount)
+
+		op.OpDepDesc = agency.Name
+		op.OpDepAbbr = agency.Id
+
+		feed.OperatingDepartments[uint64(agencyIdCount)] = op
+	}
+
+	routeMap := make(map[string]uint, 0)
+	routeIdCount := uint(0)
+
+	blockMap := make(map[string]uint, 0)
+	blockIdCount := uint(0)
+
+	tripMap := make(map[string]uint, 0)
+	tripIdCount := uint(0)
+
+	routeTrips := make(map[*gtfs.Route][]*gtfs.Trip)
+
+	for _, route := range gtfsfeed.Routes {
+		routeTrips[route] = make([]*gtfs.Trip, 0)
+	}
+
+	for _, trip := range gtfsfeed.Trips {
+		if len(trip.StopTimes) == 0 {
+			continue
+		}
+		routeTrips[trip.Route] = append(routeTrips[trip.Route], trip)
+	}
+
+	for route, trips := range routeTrips {
+		routeIdCount +=1
+		routeMap[route.Id] = routeIdCount
+
+		for seq, trip := range trips {
+			tripIdCount += 1
+			tripMap[trip.Id] = tripIdCount
+			fahrzeiten := make(map[StopPair]int)
+			haltezeiten := make(map[uint]int)
+
+			for i := 0; i < len(trip.StopTimes); i++ {
+				haltezeiten[stopMap[trip.StopTimes[i].Stop().Id]] = trip.StopTimes[i].Departure_time().SecondsSinceMidnight() - trip.StopTimes[i].Arrival_time().SecondsSinceMidnight()
+			}
+
+			for i := 1; i < len(trip.StopTimes); i++ {
+				from := trip.StopTimes[i-1]
+				to := trip.StopTimes[i]
+
+				sec := to.Arrival_time().SecondsSinceMidnight() - from.Departure_time().SecondsSinceMidnight()
+				fahrzeiten[StopPair{stopMap[from.Stop().Id], stopMap[to.Stop().Id]}] = sec
+
+				ft := uint64(1*100000000000000) + uint64(stopMap[from.Stop().Id])*100000000 + 1*1000000 + uint64(stopMap[to.Stop().Id])
+				feed.Network[uint16(agencyMap[route.Agency.Id])][ft] = int(haversine(float64(from.Stop().Lat), float64(from.Stop().Lon), float64(to.Stop().Lat), float64(to.Stop().Lon)))
+			}
+
+			l := new (vdv452.Line)
+			l.OpDepNo = int(agencyMap[route.Agency.Id])
+
+			fahrzeitGruppe := getFahrzeitGruppe(uint64(l.OpDepNo), fahrzeiten, haltezeiten, feed)
+
+			l.LineNo = int(routeIdCount)
+			l.RouteAbbr = strconv.Itoa(seq)
+			l.LineAbbr = route.Short_name
+			l.LineDesc = route.Desc
+			l.Direction = int(trip.Direction_id + 1)
+			l.RouteType = 1
+
+			for _, st := range trip.StopTimes  {
+				var rs vdv452.RouteSequence
+
+				rs.SequenceNo  = st.Sequence()
+				rs.PointType  = 1
+				rs.PointNo =  int(stopMap[st.Stop().Id])
+
+				// rs.DestNo =  // TODO
+				rs.LineNode = true
+				rs.Productive  = true
+				rs.NoBoarding = st.Pickup_type() == 1
+				rs.NoAlighting = st.Drop_off_type() == 1
+				rs.RequestStop = st.Pickup_type() > 1 || st.Drop_off_type() > 1
+
+				l.Sequence = append(l.Sequence, rs)
+			}
+
+			lineId := fmt.Sprintf("%06d", l.LineNo) + "." + l.RouteAbbr
+			feed.Lines[lineId] = l
+
+			j := new(vdv452.Journey)
+			j.JourneyNo = uint64(tripIdCount)
+			j.DepartureTime = (trip.StopTimes[0].Departure_time().SecondsSinceMidnight())
+			j.LineNo = int(routeIdCount)
+			j.RouteAbbr = strconv.Itoa(seq)
+			j.DayTypeNo = int(serviceMap[trip.Service.Id()])
+			j.JourneyType = 1  // TODO: write MENGE_FAHRTART
+			j.TimingGroupNo = fahrzeitGruppe
+
+			j.BlockNo = 0
+
+			if false && trip.Block_id != nil && len(*trip.Block_id) > 0 {
+				if _, ok := blockMap[*trip.Block_id]; !ok {
+					blockIdCount += 1
+					blockMap[*trip.Block_id] = blockIdCount
+				}
+
+				j.BlockNo = int(blockMap[*trip.Block_id])
+			}
+
+			// j.TrainNo = (feed.getInt("TRAIN_NO", r, x10p.Cols))
+
+			feed.Journeys[j.JourneyNo] = j
+		}
+	}
+
+	fmt.Fprintf(os.Stdout, " done.\n")
+	fmt.Fprintf(os.Stdout, "Outputting VDV 452 to '%s'...", *outputPath)
+
+	if _, err := os.Stat(*outputPath); os.IsNotExist(err) {
+		if path.Ext(*outputPath) == ".zip" {
+			fmt.Println("ZIP output not yet supported")
+		} else {
+			os.Mkdir(*outputPath, os.ModePerm)
+		}
+	}
+
+	w := vdv452writer.NewWriter(*outputPath)
+	e = w.Write(feed)
+
+	if e != nil {
+		fmt.Fprintf(os.Stderr, "\nError while writing VDV 452 in '%s':\n ", *outputPath)
+		fmt.Fprintln(os.Stderr, e.Error())
+		os.Exit(1)
+	}
+
+	fmt.Fprintf(os.Stdout, " done.\n")
+}
