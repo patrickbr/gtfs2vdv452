@@ -282,7 +282,7 @@ func main() {
 	agencyIdCount := uint(0)
 
 	for aid, agency := range gtfsfeed.Agencies {
-		op := new(vdv452.OperatingDepartment	)
+		op := new(vdv452.OperatingDepartment)
 		agencyIdCount += 1
 		agencyMap[aid] = agencyIdCount
 		feed.Network[uint16(agencyIdCount)] = make(map[uint64]int)
@@ -292,6 +292,14 @@ func main() {
 		op.OpDepAbbr = agency.Id
 
 		feed.OperatingDepartments[uint64(agencyIdCount)] = op
+
+		co := new(vdv452.Company)
+		co.CompanyNo = int(agencyIdCount)
+
+		co.CompanyAbbr = agency.Id
+		co.BusinessAreaDesc = agency.Name
+
+		feed.Companies[uint64(agencyIdCount)] = co
 	}
 
 	routeMap := make(map[string]uint, 0)
@@ -302,6 +310,9 @@ func main() {
 
 	tripMap := make(map[string]uint, 0)
 	tripIdCount := uint(0)
+
+	destinations := make(map[string]uint64)
+	destIdCount := uint64(0)
 
 	routeTrips := make(map[*gtfs.Route][]*gtfs.Trip)
 
@@ -320,11 +331,26 @@ func main() {
 		routeIdCount +=1
 		routeMap[route.Id] = routeIdCount
 
-		for seq, trip := range trips {
+		routeNo := uint(1)
+
+		for _, trip := range trips {
 			tripIdCount += 1
 			tripMap[trip.Id] = tripIdCount
 			fahrzeiten := make(map[StopPair]int)
 			haltezeiten := make(map[uint]int)
+
+			tripDest := uint64(0)
+
+			if trip.Headsign != nil && len(*trip.Headsign) > 0 {
+				if destId, ok := destinations[*trip.Headsign];ok {
+					tripDest = destId
+				} else {
+					destIdCount += 1
+					destinations[*trip.Headsign] = destIdCount
+
+					feed.Destinations[destIdCount] = &vdv452.Destination{destIdCount, strconv.Itoa(int(destIdCount)), (*trip.Headsign), (*trip.Headsign), strconv.Itoa(int(destIdCount))}
+				}
+			}
 
 			for i := 0; i < len(trip.StopTimes); i++ {
 				haltezeiten[stopMap[trip.StopTimes[i].Stop().Id]] = trip.StopTimes[i].Departure_time().SecondsSinceMidnight() - trip.StopTimes[i].Arrival_time().SecondsSinceMidnight()
@@ -347,7 +373,8 @@ func main() {
 			fahrzeitGruppe := getFahrzeitGruppe(uint64(l.OpDepNo), fahrzeiten, haltezeiten, feed)
 
 			l.LineNo = int(routeIdCount)
-			l.RouteAbbr = strconv.Itoa(seq)
+			l.RouteAbbr = strconv.Itoa(int(routeNo))
+			l.RouteNo = int(routeNo)
 			l.LineAbbr = route.Short_name
 			l.LineDesc = route.Desc
 			l.Direction = int(trip.Direction_id + 1)
@@ -356,11 +383,25 @@ func main() {
 			for _, st := range trip.StopTimes  {
 				var rs vdv452.RouteSequence
 
+				// default is tripdest
+				stopDest := tripDest
+
+				if st.Headsign() != nil && len(*st.Headsign()) > 0 {
+					if destId, ok := destinations[*st.Headsign()];ok {
+						stopDest = destId
+					} else {
+						destIdCount += 1
+						destinations[*st.Headsign()] = destIdCount
+
+						feed.Destinations[destIdCount] = &vdv452.Destination{destIdCount, strconv.Itoa(int(destIdCount)), (*st.Headsign()), (*st.Headsign()), strconv.Itoa(int(destIdCount))}
+					}
+				}
+
 				rs.SequenceNo  = st.Sequence()
 				rs.PointType  = 1
 				rs.PointNo =  int(stopMap[st.Stop().Id])
 
-				// rs.DestNo =  // TODO
+				rs.DestNo =  int(stopDest)
 				rs.LineNode = true
 				rs.Productive  = true
 				rs.NoBoarding = st.Pickup_type() == 1
@@ -370,16 +411,102 @@ func main() {
 				l.Sequence = append(l.Sequence, rs)
 			}
 
-			lineId := fmt.Sprintf("%06d", l.LineNo) + "." + l.RouteAbbr
-			feed.Lines[lineId] = l
+			// check if route variant is already present
+			present := false
+			for _, line := range feed.Lines {
+				if l.LineNo != line.LineNo {
+					continue
+				}
+
+				if l.OpDepNo != line.OpDepNo {
+					continue
+				}
+
+				if l.Direction != line.Direction {
+					continue
+				}
+
+				if l.LineAbbr != line.LineAbbr {
+					continue
+				}
+
+				if l.LineDesc != line.LineDesc {
+					continue
+				}
+
+				if l.RouteType != line.RouteType {
+					continue
+				}
+
+				if len(l.Sequence) != len(line.Sequence) {
+					continue
+				}
+
+				seqEq := true
+
+				for i, _ := range l.Sequence {
+					seqEq = false
+					if l.Sequence[i].SequenceNo != line.Sequence[i].SequenceNo {
+						break
+					}
+
+					if l.Sequence[i].PointType != line.Sequence[i].PointType {
+						break
+					}
+
+					if l.Sequence[i].PointNo != line.Sequence[i].PointNo {
+						break
+					}
+
+					if l.Sequence[i].DestNo != line.Sequence[i].DestNo {
+						break
+					}
+
+					if l.Sequence[i].LineNode != line.Sequence[i].LineNode {
+						break
+					}
+
+					if l.Sequence[i].Productive != line.Sequence[i].Productive {
+						break
+					}
+
+					if l.Sequence[i].NoBoarding != line.Sequence[i].NoBoarding {
+						break
+					}
+
+					if l.Sequence[i].NoAlighting != line.Sequence[i].NoAlighting {
+						break
+					}
+
+					if l.Sequence[i].RequestStop != line.Sequence[i].RequestStop {
+						break
+					}
+
+					seqEq = true
+				}
+
+				if seqEq {
+					present = true
+					l = line
+					break
+				}
+			}
+
+			if !present {
+				lineId := fmt.Sprintf("%06d", l.LineNo) + "." + l.RouteAbbr
+				feed.Lines[lineId] = l
+
+				// route no is now used...
+				routeNo += 1
+			}
 
 			j := new(vdv452.Journey)
 			j.JourneyNo = uint64(tripIdCount)
 			j.DepartureTime = (trip.StopTimes[0].Departure_time().SecondsSinceMidnight())
 			j.LineNo = int(routeIdCount)
-			j.RouteAbbr = strconv.Itoa(seq)
+			j.RouteAbbr = l.RouteAbbr
 			j.DayTypeNo = int(serviceMap[trip.Service.Id()])
-			j.JourneyType = 1  // TODO: write MENGE_FAHRTART
+			j.JourneyType = 1
 			j.TimingGroupNo = fahrzeitGruppe
 
 			j.BlockNo = 0
@@ -393,7 +520,7 @@ func main() {
 				j.BlockNo = int(blockMap[*trip.Block_id])
 			}
 
-			// j.TrainNo = (feed.getInt("TRAIN_NO", r, x10p.Cols))
+			j.TrainNo = 0
 
 			feed.Journeys[j.JourneyNo] = j
 		}
