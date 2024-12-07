@@ -15,15 +15,25 @@ import (
 	"math"
 	"os"
 	"path"
+	"strings"
 	"strconv"
 	"patrickbrosi.de/vdv452writer"
 	"patrickbrosi.de/vdv452parser"
 	"patrickbrosi.de/vdv452parser/vdv452"
+	"github.com/patrickbr/gtfstidy/processors"
 )
 
 type StopPair struct {
 	from uint
 	to uint
+}
+
+func trunc(s string, maxLen int) string {
+    runes := []rune(s)
+    if len(runes) <= maxLen {
+        return s
+    }
+    return string(runes[0:maxLen])
 }
 
 var DEG_TO_RAD float64 = 0.017453292519943295769236907684886127134428718885417254560
@@ -170,34 +180,58 @@ func main() {
 		os.Exit(1)
 	}
 
+	feedStartDate := gtfs.Date{}
+	feedEndDate := gtfs.Date{}
+
+	for _, t := range gtfsfeed.Trips {
+		feedStartDate = t.Service.GetFirstDefinedDate()
+		feedEndDate = t.Service.GetLastDefinedDate()
+		break
+	}
+
+	for _, t := range gtfsfeed.Trips {
+
+		if t.Service.GetFirstDefinedDate().GetTime().Before(feedStartDate.GetTime()) {
+			feedStartDate = t.Service.GetFirstDefinedDate()
+		}
+
+		if t.Service.GetLastDefinedDate().GetTime().After(feedEndDate.GetTime()) {
+			feedEndDate = t.Service.GetLastDefinedDate()
+		}
+	}
+
 	feed := vdv452parser.NewVDV452(*divaProj)
 
 	if len(gtfsfeed.FeedInfos) > 0 {
-		feed.Validity = int(gtfsfeed.FeedInfos[0].Start_date.Year()) * 10000 + int(gtfsfeed.FeedInfos[0].Start_date.Month()) * 100 + int(gtfsfeed.FeedInfos[0].Start_date.Day())
+		feed.Validity = int(feedStartDate.Year()) * 10000 + int(feedStartDate.Month()) * 100 + int(feedStartDate.Day())
 		feed.BaseVersion = feed.Validity
 		feed.BaseVersionText = gtfsfeed.FeedInfos[0].Version
 	}
 
-	serviceMap := make(map[string]uint64, 0)
-	serviceIdCount := uint64(1)
+	nonoverlapper := processors.ServiceNonOverlapper{DayNames : []string{"Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"}, YearWeekName : "KW"}
+	nonoverlapper.Run(gtfsfeed)
 
-	for sid, service := range gtfsfeed.Services {
-		feed.DayTypes[serviceIdCount] = &vdv452.DayType{DayTypeNo: int(serviceIdCount), OperatingDays: make(map[uint64]vdv452.Void, 0)}
-		serviceMap[sid] = serviceIdCount
+	serviceIdCount := uint64(0)
+	serviceMap := make(map[*gtfs.Service]uint64)
+
+	for id, service := range gtfsfeed.Services {
+		serviceIdCount += 1
+
+		feed.DayTypes[serviceIdCount] = &vdv452.DayType{DayTypeNo: int(serviceIdCount), OperatingDays: make(map[uint64]vdv452.Void, 0), DayTypeDesc: id}
+		serviceMap[service] = serviceIdCount
 
 		start := service.GetFirstDefinedDate()
 		end := service.GetLastDefinedDate()
 		for d := start; !d.GetTime().After(end.GetTime()); d = d.GetOffsettedDate(1) {
 			if service.IsActiveOn(d) {
-				feed.DayTypes[serviceIdCount].OperatingDays[uint64(d.Year()) * 10000 +uint64(d.Month()) * 100 + uint64(d.Day())] = vdv452.Void{}
+				day := uint64(d.Year()) * 10000 +uint64(d.Month()) * 100 + uint64(d.Day())
+				feed.DayTypes[serviceIdCount].OperatingDays[day] = vdv452.Void{}
 			}
 		}
-
-		serviceIdCount += 1
 	}
 
 	stopMap := make(map[string]uint, 0)
-	stopIdCount := uint(1)
+	stopIdCount := uint(100000)
 
 	parentCount := make(map[*gtfs.Stop]uint, 0)
 
@@ -225,11 +259,10 @@ func main() {
 				stopIdCount += 1
 			}
 
-			s.Stop_Point_No = parentCount[stop.Parent_station]
-
 			parentCount[stop.Parent_station] = 	parentCount[stop.Parent_station] + 1
+			s.Stop_Point_No = parentCount[stop.Parent_station]
 		} else {
-			s.Stop_Point_No =  0
+			s.Stop_Point_No =  1
 		}
 
 		feed.Stops[uint64(s.Point_Type)*7000000+uint64(s.Point_No)] = s
@@ -244,18 +277,27 @@ func main() {
 		s.Point_Type = int8(1)
 
 		s.Point_No = stopMap[sid]
-		s.Point_Desc = stop.Name
+
+		if stop.Parent_station != nil && stop.Name != stop.Parent_station.Name && strings.HasPrefix(stop.Name, stop.Parent_station.Name) && len(strings.Replace(stop.Name, stop.Parent_station.Name, "", 1)) > 4 {
+			s.Point_Desc = trunc(strings.Replace(stop.Name, stop.Parent_station.Name, "", 1), 40)
+		} else {
+			s.Point_Desc = trunc(stop.Name, 40)
+		}
+
 		s.Stop_No_International = stop.Id
+
 		if stop.Parent_station != nil {
 			s.Stop_No = stopMap[stop.Parent_station.Id]
 			s.Stop_Type = int8(1)  // 1: Haltepunkt
 			s.Stop_Abbr = strconv.Itoa(int(s.Stop_No))
-			s.Stop_Desc = stop.Parent_station.Name
+
+			s.Stop_Desc = trunc(stop.Parent_station.Name, 40)
 		} else {
 			s.Stop_No = stopIdCount
+			s.Stop_Type = int8(1)  // 1: Haltepunkt
 			s.Stop_Abbr = strconv.Itoa(int(s.Stop_No))
 			stopIdCount += 1
-			s.Stop_Desc = stop.Name
+			s.Stop_Desc = s.Point_Desc
 			s.Stop_No_International = stop.Id
 		}
 
@@ -302,13 +344,11 @@ func main() {
 		feed.Companies[uint64(agencyIdCount)] = co
 	}
 
-	routeMap := make(map[string]uint, 0)
-	routeIdCount := uint(0)
+	routeIdCount := uint(1000)
 
 	blockMap := make(map[string]uint, 0)
 	blockIdCount := uint(0)
 
-	tripMap := make(map[string]uint, 0)
 	tripIdCount := uint(0)
 
 	destinations := make(map[string]uint64)
@@ -316,8 +356,11 @@ func main() {
 
 	routeTrips := make(map[*gtfs.Route][]*gtfs.Trip)
 
+	uniqueRoutes := make(map[string][]*gtfs.Route)
+
 	for _, route := range gtfsfeed.Routes {
 		routeTrips[route] = make([]*gtfs.Trip, 0)
+		uniqueRoutes[route.Short_name] = append(uniqueRoutes[route.Short_name], route)
 	}
 
 	for _, trip := range gtfsfeed.Trips {
@@ -327,202 +370,221 @@ func main() {
 		routeTrips[trip.Route] = append(routeTrips[trip.Route], trip)
 	}
 
-	for route, trips := range routeTrips {
-		routeIdCount +=1
-		routeMap[route.Id] = routeIdCount
+	for shortName, routes := range uniqueRoutes {
+		for i, route := range routes {
+			routeIdCount +=1
 
-		routeNo := uint(1)
+			routeNo := uint(100)
 
-		for _, trip := range trips {
-			tripIdCount += 1
-			tripMap[trip.Id] = tripIdCount
-			fahrzeiten := make(map[StopPair]int)
-			haltezeiten := make(map[uint]int)
+			routeShortName := shortName
 
-			tripDest := uint64(0)
+			if len(routes) > 1 {
+				routeShortName += "." + strconv.Itoa(i)
 
-			if trip.Headsign != nil && len(*trip.Headsign) > 0 {
-				if destId, ok := destinations[*trip.Headsign];ok {
-					tripDest = destId
-				} else {
-					destIdCount += 1
-					destinations[*trip.Headsign] = destIdCount
-
-					feed.Destinations[destIdCount] = &vdv452.Destination{destIdCount, strconv.Itoa(int(destIdCount)), (*trip.Headsign), (*trip.Headsign), strconv.Itoa(int(destIdCount))}
+				if len(routeShortName) > 6 {
+					routeShortName = strconv.Itoa(int(routeIdCount))
 				}
 			}
 
-			for i := 0; i < len(trip.StopTimes); i++ {
-				haltezeiten[stopMap[trip.StopTimes[i].Stop().Id]] = trip.StopTimes[i].Departure_time().SecondsSinceMidnight() - trip.StopTimes[i].Arrival_time().SecondsSinceMidnight()
-			}
+			for _, trip := range routeTrips[route] {
+				fahrzeiten := make(map[StopPair]int)
+				haltezeiten := make(map[uint]int)
 
-			for i := 1; i < len(trip.StopTimes); i++ {
-				from := trip.StopTimes[i-1]
-				to := trip.StopTimes[i]
+				tripDest := uint64(0)
 
-				sec := to.Arrival_time().SecondsSinceMidnight() - from.Departure_time().SecondsSinceMidnight()
-				fahrzeiten[StopPair{stopMap[from.Stop().Id], stopMap[to.Stop().Id]}] = sec
-
-				ft := uint64(1*100000000000000) + uint64(stopMap[from.Stop().Id])*100000000 + 1*1000000 + uint64(stopMap[to.Stop().Id])
-				feed.Network[uint16(agencyMap[route.Agency.Id])][ft] = int(haversine(float64(from.Stop().Lat), float64(from.Stop().Lon), float64(to.Stop().Lat), float64(to.Stop().Lon)))
-			}
-
-			l := new (vdv452.Line)
-			l.OpDepNo = int(agencyMap[route.Agency.Id])
-
-			fahrzeitGruppe := getFahrzeitGruppe(uint64(l.OpDepNo), fahrzeiten, haltezeiten, feed)
-
-			l.LineNo = int(routeIdCount)
-			l.RouteAbbr = strconv.Itoa(int(routeNo))
-			l.RouteNo = int(routeNo)
-			l.LineAbbr = route.Short_name
-			l.LineDesc = route.Desc
-			l.Direction = int(trip.Direction_id + 1)
-			l.RouteType = 1
-
-			for _, st := range trip.StopTimes  {
-				var rs vdv452.RouteSequence
-
-				// default is tripdest
-				stopDest := tripDest
-
-				if st.Headsign() != nil && len(*st.Headsign()) > 0 {
-					if destId, ok := destinations[*st.Headsign()];ok {
-						stopDest = destId
+				if trip.Headsign != nil && len(*trip.Headsign) > 0 {
+					if destId, ok := destinations[*trip.Headsign];ok {
+						tripDest = destId
 					} else {
 						destIdCount += 1
-						destinations[*st.Headsign()] = destIdCount
+						destinations[*trip.Headsign] = destIdCount
 
-						feed.Destinations[destIdCount] = &vdv452.Destination{destIdCount, strconv.Itoa(int(destIdCount)), (*st.Headsign()), (*st.Headsign()), strconv.Itoa(int(destIdCount))}
+						feed.Destinations[destIdCount] = &vdv452.Destination{destIdCount, strconv.Itoa(int(destIdCount)), (*trip.Headsign), (*trip.Headsign), strconv.Itoa(int(destIdCount))}
+						tripDest = destIdCount
 					}
 				}
 
-				rs.SequenceNo  = st.Sequence()
-				rs.PointType  = 1
-				rs.PointNo =  int(stopMap[st.Stop().Id])
+				for i := 1; i < len(trip.StopTimes); i++ {
+					haltezeiten[stopMap[trip.StopTimes[i].Stop().Id]] = trip.StopTimes[i].Departure_time().SecondsSinceMidnight() - trip.StopTimes[i].Arrival_time().SecondsSinceMidnight()
+				}
 
-				rs.DestNo =  int(stopDest)
-				rs.LineNode = true
-				rs.Productive  = true
-				rs.NoBoarding = st.Pickup_type() == 1
-				rs.NoAlighting = st.Drop_off_type() == 1
-				rs.RequestStop = st.Pickup_type() > 1 || st.Drop_off_type() > 1
+				for i := 1; i < len(trip.StopTimes); i++ {
+					from := trip.StopTimes[i-1]
+					to := trip.StopTimes[i]
 
-				l.Sequence = append(l.Sequence, rs)
+					sec := to.Arrival_time().SecondsSinceMidnight() - from.Departure_time().SecondsSinceMidnight()
+					fahrzeiten[StopPair{stopMap[from.Stop().Id], stopMap[to.Stop().Id]}] = sec
+
+					ft := uint64(1*100000000000000) + uint64(stopMap[from.Stop().Id])*100000000 + 1*1000000 + uint64(stopMap[to.Stop().Id])
+					feed.Network[uint16(agencyMap[route.Agency.Id])][ft] = int(haversine(float64(from.Stop().Lat), float64(from.Stop().Lon), float64(to.Stop().Lat), float64(to.Stop().Lon)))
+				}
+
+				l := new (vdv452.Line)
+				l.OpDepNo = int(agencyMap[route.Agency.Id])
+
+				fahrzeitGruppe := getFahrzeitGruppe(uint64(l.OpDepNo), fahrzeiten, haltezeiten, feed)
+
+				l.LineNo = int(routeIdCount)
+				l.RouteAbbr = strconv.Itoa(int(routeNo))
+				l.RouteNo = int(routeNo)
+				l.LineAbbr = trunc(routeShortName, 6)
+
+				if len(route.Long_name) > 0 {
+					l.LineDesc = trunc(route.Long_name + " " + route.Desc, 40)
+				} else {
+					l.LineDesc = trunc(route.Short_name + " " + route.Desc, 40)
+				}
+				l.Direction = int(trip.Direction_id + 1)
+				l.RouteType = 1
+
+				for _, st := range trip.StopTimes  {
+					var rs vdv452.RouteSequence
+
+					// default is tripdest
+					stopDest := tripDest
+
+					if st.Headsign() != nil && len(*st.Headsign()) > 0 {
+						if destId, ok := destinations[*st.Headsign()];ok {
+							stopDest = destId
+						} else {
+							destIdCount += 1
+							destinations[*st.Headsign()] = destIdCount
+
+							feed.Destinations[destIdCount] = &vdv452.Destination{destIdCount, strconv.Itoa(int(destIdCount)), (*st.Headsign()), (*st.Headsign()), strconv.Itoa(int(destIdCount))}
+							stopDest = destIdCount
+						}
+					}
+
+					rs.SequenceNo  = st.Sequence() + 1
+					rs.PointType  = 1
+					rs.PointNo =  int(stopMap[st.Stop().Id])
+
+					rs.DestNo =  int(stopDest)
+					rs.LineNode = true
+					rs.Productive  = true
+					rs.NoBoarding = st.Pickup_type() == 1
+					rs.NoAlighting = st.Drop_off_type() == 1
+					rs.RequestStop = st.Pickup_type() > 1 || st.Drop_off_type() > 1
+
+					l.Sequence = append(l.Sequence, rs)
+				}
+
+				// check if route variant is already present
+				present := false
+				for _, line := range feed.Lines {
+					if l.LineNo != line.LineNo {
+						continue
+					}
+
+					if l.OpDepNo != line.OpDepNo {
+						continue
+					}
+
+					if l.Direction != line.Direction {
+						continue
+					}
+
+					if l.LineAbbr != line.LineAbbr {
+						continue
+					}
+
+					if l.LineDesc != line.LineDesc {
+						continue
+					}
+
+					if l.RouteType != line.RouteType {
+						continue
+					}
+
+					if len(l.Sequence) != len(line.Sequence) {
+						continue
+					}
+
+					seqEq := true
+
+					for i, _ := range l.Sequence {
+						seqEq = false
+						if l.Sequence[i].SequenceNo != line.Sequence[i].SequenceNo {
+							break
+						}
+
+						if l.Sequence[i].PointType != line.Sequence[i].PointType {
+							break
+						}
+
+						if l.Sequence[i].PointNo != line.Sequence[i].PointNo {
+							break
+						}
+
+						if l.Sequence[i].DestNo != line.Sequence[i].DestNo {
+							break
+						}
+
+						if l.Sequence[i].LineNode != line.Sequence[i].LineNode {
+							break
+						}
+
+						if l.Sequence[i].Productive != line.Sequence[i].Productive {
+							break
+						}
+
+						if l.Sequence[i].NoBoarding != line.Sequence[i].NoBoarding {
+							break
+						}
+
+						if l.Sequence[i].NoAlighting != line.Sequence[i].NoAlighting {
+							break
+						}
+
+						if l.Sequence[i].RequestStop != line.Sequence[i].RequestStop {
+							break
+						}
+
+						seqEq = true
+					}
+
+					if seqEq {
+						present = true
+						l = line
+						break
+					}
+				}
+
+				if !present {
+					lineId := fmt.Sprintf("%06d", l.LineNo) + "." + l.RouteAbbr
+					feed.Lines[lineId] = l
+
+					// route no is now used...
+					routeNo += 1
+				}
+
+
+				tripIdCount += 1
+
+				j := new(vdv452.Journey)
+				j.JourneyNo = uint64(tripIdCount)
+				j.DepartureTime = (trip.StopTimes[0].Departure_time().SecondsSinceMidnight())
+				j.LineNo = int(routeIdCount)
+				j.RouteAbbr = l.RouteAbbr
+				j.DayTypeNo = int(serviceMap[trip.Service])
+				j.JourneyType = 1
+				j.TimingGroupNo = fahrzeitGruppe
+
+				j.BlockNo = 0
+
+				if false && trip.Block_id != nil && len(*trip.Block_id) > 0 {
+					if _, ok := blockMap[*trip.Block_id]; !ok {
+						blockIdCount += 1
+						blockMap[*trip.Block_id] = blockIdCount
+					}
+
+					j.BlockNo = int(blockMap[*trip.Block_id])
+				}
+
+				j.TrainNo = 0
+
+				feed.Journeys[j.JourneyNo] = j
 			}
-
-			// check if route variant is already present
-			present := false
-			for _, line := range feed.Lines {
-				if l.LineNo != line.LineNo {
-					continue
-				}
-
-				if l.OpDepNo != line.OpDepNo {
-					continue
-				}
-
-				if l.Direction != line.Direction {
-					continue
-				}
-
-				if l.LineAbbr != line.LineAbbr {
-					continue
-				}
-
-				if l.LineDesc != line.LineDesc {
-					continue
-				}
-
-				if l.RouteType != line.RouteType {
-					continue
-				}
-
-				if len(l.Sequence) != len(line.Sequence) {
-					continue
-				}
-
-				seqEq := true
-
-				for i, _ := range l.Sequence {
-					seqEq = false
-					if l.Sequence[i].SequenceNo != line.Sequence[i].SequenceNo {
-						break
-					}
-
-					if l.Sequence[i].PointType != line.Sequence[i].PointType {
-						break
-					}
-
-					if l.Sequence[i].PointNo != line.Sequence[i].PointNo {
-						break
-					}
-
-					if l.Sequence[i].DestNo != line.Sequence[i].DestNo {
-						break
-					}
-
-					if l.Sequence[i].LineNode != line.Sequence[i].LineNode {
-						break
-					}
-
-					if l.Sequence[i].Productive != line.Sequence[i].Productive {
-						break
-					}
-
-					if l.Sequence[i].NoBoarding != line.Sequence[i].NoBoarding {
-						break
-					}
-
-					if l.Sequence[i].NoAlighting != line.Sequence[i].NoAlighting {
-						break
-					}
-
-					if l.Sequence[i].RequestStop != line.Sequence[i].RequestStop {
-						break
-					}
-
-					seqEq = true
-				}
-
-				if seqEq {
-					present = true
-					l = line
-					break
-				}
-			}
-
-			if !present {
-				lineId := fmt.Sprintf("%06d", l.LineNo) + "." + l.RouteAbbr
-				feed.Lines[lineId] = l
-
-				// route no is now used...
-				routeNo += 1
-			}
-
-			j := new(vdv452.Journey)
-			j.JourneyNo = uint64(tripIdCount)
-			j.DepartureTime = (trip.StopTimes[0].Departure_time().SecondsSinceMidnight())
-			j.LineNo = int(routeIdCount)
-			j.RouteAbbr = l.RouteAbbr
-			j.DayTypeNo = int(serviceMap[trip.Service.Id()])
-			j.JourneyType = 1
-			j.TimingGroupNo = fahrzeitGruppe
-
-			j.BlockNo = 0
-
-			if false && trip.Block_id != nil && len(*trip.Block_id) > 0 {
-				if _, ok := blockMap[*trip.Block_id]; !ok {
-					blockIdCount += 1
-					blockMap[*trip.Block_id] = blockIdCount
-				}
-
-				j.BlockNo = int(blockMap[*trip.Block_id])
-			}
-
-			j.TrainNo = 0
-
-			feed.Journeys[j.JourneyNo] = j
 		}
 	}
 
