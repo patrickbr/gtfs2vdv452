@@ -17,9 +17,9 @@ import (
 	"path"
 	"strings"
 	"strconv"
-	"patrickbrosi.de/vdv452writer"
-	"patrickbrosi.de/vdv452parser"
-	"patrickbrosi.de/vdv452parser/vdv452"
+	"github.com/patrickbr/vdv452writer"
+	"github.com/patrickbr/vdv452parser"
+	"github.com/patrickbr/vdv452parser/vdv452"
 	"github.com/patrickbr/gtfstidy/processors"
 )
 
@@ -200,7 +200,7 @@ func main() {
 		}
 	}
 
-	feed := vdv452parser.NewVDV452(*divaProj)
+	feed := vdv452parser.NewVDV452(*divaProj, 0)
 
 	if len(gtfsfeed.FeedInfos) > 0 {
 		feed.Validity = int(feedStartDate.Year()) * 10000 + int(feedStartDate.Month()) * 100 + int(feedStartDate.Day())
